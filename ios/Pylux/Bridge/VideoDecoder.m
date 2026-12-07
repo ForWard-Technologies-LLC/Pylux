@@ -320,8 +320,12 @@ static uint8_t h265NALType(const uint8_t *nal, size_t len) {
         return NO;
     }
     if (!self.session) {
-        os_log_with_type(g_vdec_log, OS_LOG_TYPE_ERROR, "[feedSample] Decoder session not available");
-        return NO;
+        // The session may have been dropped after kVTInvalidSessionErr (see below): rebuild it.
+        if (self.formatDesc) [self createSession];
+        if (!self.session) {
+            os_log_with_type(g_vdec_log, OS_LOG_TYPE_ERROR, "[feedSample] Decoder session not available");
+            return NO;
+        }
     }
     NSMutableData *avcc = [NSMutableData dataWithCapacity:bufSize + 256];
     off = 0;
@@ -361,6 +365,15 @@ static uint8_t h265NALType(const uint8_t *nal, size_t len) {
     CFRelease(sampleBuf);
     if (err != noErr) {
         os_log_with_type(g_vdec_log, OS_LOG_TYPE_ERROR, "[feedSample] VTDecompressionSessionDecodeFrame err=%d buf=%zu lost=%d", (int)err, bufSize, (int)framesLost);
+        // iOS invalidates the decompression session when the app goes to the background
+        // (kVTInvalidSessionErr, -12903). Without this the stream stays "connected" but no
+        // frame is ever decoded again. Drop the session; the next sample rebuilds it. Returning NO
+        // leaves the frame incomplete, so the video receiver reports it to the console as corrupt.
+        if (err == kVTInvalidSessionErr) {
+            VTDecompressionSessionInvalidate(self.session);
+            CFRelease(self.session);
+            self.session = NULL;
+        }
         return NO;
     }
     if (s_callbackCount <= 5 || (self.presentationTimeStamp > 0 && self.presentationTimeStamp % 300 == 1)) {
